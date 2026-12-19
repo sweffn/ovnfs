@@ -89,17 +89,30 @@ type Caches struct {
 	// [Caches.lookupInfo]).
 	namesMu sync.RWMutex
 	names   map[ident.ID]string
-	// heldFiles is the record of the cache-root files the fence showed, with
-	// their sums, for a link change past it (held.go).
-	heldFiles heldRecord
-	// walked is closed once the walk of the cache roots ended; walking says
-	// a walk was started, as [Base.TakeCaches] does for a shared folder.
-	walking atomic.Bool
-	walked  chan struct{}
-	// released is closed once the base stops serving the snapshot (see
-	// [Base.ReleaseCaches]); its walk then ends early.
-	released chan struct{}
+	owner   *Base
+	// ledger is the folder's record of the files below its cache roots, set
+	// when the fence shows them (held.go, ledger.go). answers and forgotten
+	// are this snapshot's own: the change time each path was last answered
+	// at, and the paths it answered absent or changed, which never come back.
+	// reads counts the answers that took a read since it last asked for a walk.
+	// earlier is the record a build before the ledger left with the
+	// snapshot, nil for none; set before the snapshot is served.
+	ledger    *ledger
+	earlier   *heldRecord
+	heldMu    sync.Mutex
+	answers   map[string]int64
+	reads     int
+	forgotten map[string]bool
+	// walked is closed once a ledger walk begun past the fence ended, or the
+	// snapshot stopped waiting for one; walking says one was requested.
+	walking  atomic.Bool
+	walked   chan struct{}
+	walkOnce sync.Once
+	dropped  bool // the snapshot stopped waiting for a walk; ledger.wmu
 }
+
+// endWalk closes walked once.
+func (c *Caches) endWalk() { c.walkOnce.Do(func() { close(c.walked) }) }
 
 // cacheRoot is a local root the snapshot holds, as the folder had it when the
 // snapshot began. A directory root presents this metadata (see [Caches.lstat]).
@@ -120,7 +133,7 @@ func (c *Caches) Wait() { <-c.done }
 func (b *Base) newCaches(id string) *Caches {
 	dir := filepath.Join(b.config.StateDir, cachesDir, id)
 	t := filepath.Join(dir, treeDir)
-	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{}), walked: make(chan struct{}), released: make(chan struct{})}
+	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{}), walked: make(chan struct{}), owner: b}
 	if !c.virtual || len(b.gitRoots) != 0 {
 		c.files = newTree(t)
 	}
@@ -157,9 +170,7 @@ func (b *Base) takeCaches(c *Caches) *Caches {
 			c.fence.at = at
 		}
 	}
-	if c.shared() {
-		c.walking.Store(true)
-	}
+	c.useLedger(b, true)
 	if c.files == nil {
 		c.finish()
 	}
@@ -167,10 +178,28 @@ func (b *Base) takeCaches(c *Caches) *Caches {
 	if c.files != nil {
 		go c.take(b)
 	}
-	if c.walking.Load() {
-		go c.walk(b)
-	}
 	return c
+}
+
+// useLedger gives a fenced snapshot of a folder with cache roots the
+// folder's ledger and records its fence there; walk asks for a walk begun
+// past the fence, which a snapshot reopened needs only when none ended
+// before.
+func (c *Caches) useLedger(b *Base, walk bool) {
+	if !c.shared() || c.fence.at == 0 || len(b.fencedRoots) == 0 {
+		return
+	}
+	c.ledger = b.ledgerOf()
+	c.ledger.keepFence(c)
+	if !walk {
+		c.ledger.inherit(c.earlier)
+		_, err := os.Stat(filepath.Join(c.dir, walkedFile))
+		walk = err != nil
+	}
+	if walk {
+		c.walking.Store(true)
+		c.ledger.request(c)
+	}
 }
 
 // tickWait bounds how long stamp waits for the state volume's clock to move
@@ -179,7 +208,7 @@ func (b *Base) takeCaches(c *Caches) *Caches {
 const tickWait = 20 * time.Millisecond
 
 // stamp sets the snapshot's fence and records it in fenceFile, in place of any
-// earlier fence and the record (heldFile) kept under it. The fence is
+// earlier fence and the mark that a walk past it ended (walkedFile). The fence is
 // read off the state volume's own clock, the change time it gives a file
 // made now, since that clock stamps the folder's entries and may tick behind
 // the daemon's. It is the first tick after the one stamp was called in: a
@@ -191,10 +220,14 @@ func (c *Caches) stamp() (int64, error) {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return 0, err
 	}
-	// A record kept under an earlier fence of the snapshot sums the files as
-	// that fence showed them: it goes before the new fence is recorded.
-	if err := os.Remove(filepath.Join(c.dir, heldFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, err
+	// A walk past an earlier fence of the snapshot can miss what changed
+	// before the new one: its mark goes before the new fence is recorded,
+	// and so does an earlier build's record of that walk.
+	c.earlier.close()
+	for _, name := range []string{walkedFile, heldFile, heldIndexFile} {
+		if err := os.Remove(filepath.Join(c.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
 	}
 	name := filepath.Join(c.dir, fenceFile)
 	called, err := volumeNow(name)
@@ -283,7 +316,8 @@ func (b *Base) OpenCaches(id string) *Caches {
 		if c.virtual && c.files == nil && len(b.fencedRoots) != 0 && c.fence.at == 0 {
 			return b.takeCaches(c)
 		}
-		c.heldLoad()
+		c.earlier = earlierRecord(c.dir, c.fence.at)
+		c.useLedger(b, false)
 	}
 	c.finish()
 	b.serve(c)
@@ -296,12 +330,11 @@ func (c *Caches) copiesLocal(root string) bool {
 }
 
 // finish makes a snapshot with no pending copies immediately available. A
-// snapshot whose cache roots no walk sums (see [heldRecord]) has none to wait
-// for.
+// snapshot that asked for no walk (see [ledger]) has none to wait for.
 func (c *Caches) finish() {
 	close(c.listed)
 	if !c.walking.Load() {
-		close(c.walked)
+		c.endWalk()
 	}
 	c.ready.Store(true)
 	close(c.done)
@@ -310,6 +343,7 @@ func (c *Caches) finish() {
 // close waits for an active take before releasing the copied tree, if any.
 func (c *Caches) close() {
 	c.Wait()
+	c.earlier.close()
 	if c.files != nil {
 		c.files.close()
 	}
@@ -340,7 +374,7 @@ func (b *Base) CachesIDs() ([]string, error) {
 }
 
 // ReleaseCaches stops serving snapshot id, once a take in progress has ended
-// and its walk of the cache roots stopped, closes its open tree and returns
+// and it stopped waiting for a walk, forgets its fence in the ledger, closes its open tree and returns
 // its directory, which is the caller's from then on. The registry calls it for
 // snapshots no checkout uses any more and moves the directory to its trash.
 func (b *Base) ReleaseCaches(id string) string {
@@ -349,9 +383,9 @@ func (b *Base) ReleaseCaches(id string) string {
 	delete(b.caches, id)
 	b.mu.Unlock()
 	if c != nil {
-		close(c.released)
-		if c.walking.Load() {
-			<-c.walked
+		if c.ledger != nil {
+			c.ledger.drop(c)
+			c.ledger.dropFence(c)
 		}
 		c.close()
 	}

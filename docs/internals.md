@@ -454,13 +454,24 @@ A change time also moves when nothing in the file did: another name is
 linked to it, or unlinked from it, as a package manager linking store
 files into a tree does, or a worktree's removal, a backup or a store prune.
 Such a file would leave every open checkout although its bytes are the ones
-the fence showed. So a snapshot keeps a record of the files it showed
-(`base/held.go`, file `held`): the inode, type, size, mtime and a sum of the
-bytes of each, taken once by a low-priority walk of the cache roots. Two
-walks run at a time across bases, and a released snapshot's walk stops. A
-walk takes the sum of a file that has not changed since an earlier snapshot
-of the base, still the same entry with its change time before that
-snapshot's fence, from that snapshot's record instead of reading it again.
+the fence showed. So a folder keeps a ledger of the files below its cache
+roots (`base/ledger.go`, a file for each folder below the state's `held/`,
+kept by `internal/cowtree`): for each file a row with the inode, type, size,
+mtime,
+the change time it had and a sum of its bytes then, and the start of the
+last walk that still found it at that change time. A change time is never
+set back, so a row's sum is the file's bytes for as long as it keeps that
+change time, and a snapshot uses the row whose change time is before its
+fence and that a walk begun at or after its fence saw. Rows belong to the
+folder, not to a snapshot: every base and snapshot on it shares them. A
+low-priority walk of the cache roots, one at a time per folder and two
+across folders, sums only the files no row describes, so after a folder's
+first walk a new snapshot, base or revision costs a stat of each file and a
+read of those that changed. A walk serves every snapshot fenced before it
+began, and stops once they are all released. One that finds a folder as
+recorded writes its own start and nothing else. The rows of a file that is
+gone go with the last snapshot whose fence uses them, and the ledger of a
+folder that is gone when the daemon next starts.
 A file past the fence stays in the view while it is still that entry with
 those bytes, and each read sums it again through the open descriptor or
 trusts the change time it last answered at. Anything else past the fence
@@ -476,6 +487,15 @@ makes the client look the name up again within seconds.
 
 A snapshot taken by a build that cloned cache roots still holds those clones,
 unread, until it goes; its fence is when it was complete.
+
+A build before the ledger kept a record of sums with each snapshot (`held`).
+A snapshot such a build took keeps its record until it goes, and answers by
+it for a file past its fence that the ledger has no row of: one whose
+change time moved before the ledger's first walk. The record is read
+through an index beside it (`held.index`), made on first use and mapped,
+never loaded. The ledger's walks take from the newest record of a folder the
+sum of every file that has not changed since that snapshot's fence, so the
+folder's cached files are not all read again after the upgrade.
 
 ## Statistics
 

@@ -82,11 +82,15 @@ type Mirror interface {
 type Config struct {
 	ID, StateDir string
 	Store        *store.Store
-	FrozenLocal  bool            // copy/clone local roots at checkout open instead of reading them live
-	Fetch        Fetcher         // remote bases only
-	Mirror       Mirror          // remote bases only; nil reads everything through Fetch
-	Stats        *stats.Recorder // records how long cache snapshots take; nil records nothing
-	OnFault      func(msg string)
+	// LedgerDir holds the ledgers of the folders' cache roots, one per
+	// folder, shared by every base on it (see ledger); empty keeps the base's
+	// own below StateDir.
+	LedgerDir   string
+	FrozenLocal bool            // copy/clone local roots at checkout open instead of reading them live
+	Fetch       Fetcher         // remote bases only
+	Mirror      Mirror          // remote bases only; nil reads everything through Fetch
+	Stats       *stats.Recorder // records how long cache snapshots take; nil records nothing
+	OnFault     func(msg string)
 	// StopTakes closes on registry shutdown, before its workers and bases are joined.
 	StopTakes <-chan struct{}
 	// DiscardTree moves an interrupted snapshot tree to the registry's trash.
@@ -111,6 +115,7 @@ type Base struct {
 	proofs      dirProofs // folder directories proven real, for lookups below cache roots
 	mu          sync.Mutex
 	caches      map[string]*Caches // mu: the cache snapshots served, by id
+	ledger      *ledger            // mu: the folder's ledger, once a snapshot uses it
 	closing     chan struct{}      // closed before Close waits for active takes
 	closeOnce   sync.Once
 	closeErr    error
@@ -482,13 +487,20 @@ func (b *Base) Close() error {
 		}
 		b.objectsMu.Unlock()
 		for _, c := range b.served() {
-			// A snapshot being taken still writes its tree, and its walk of
-			// the cache roots its record (held.go), below the base's storage:
-			// both end before its files close.
-			if c.walking.Load() {
-				<-c.walked
+			// A snapshot being taken still writes its tree below the base's
+			// storage: it ends before its files close. A walk stops writing
+			// to the snapshot once dropped.
+			if c.ledger != nil {
+				c.ledger.drop(c)
 			}
 			c.close()
+		}
+		b.mu.Lock()
+		l := b.ledger
+		b.ledger = nil
+		b.mu.Unlock()
+		if l != nil {
+			l.release()
 		}
 		b.closeErr = errors.Join(errs...)
 	})

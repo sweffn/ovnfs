@@ -1,50 +1,41 @@
 package base
 
 import (
-	"bufio"
 	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"io"
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
-	"runtime"
-	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 	"github.com/stencil-hq/ovnfs/internal/ident"
-	"github.com/stencil-hq/ovnfs/internal/lowprio"
 	"github.com/stencil-hq/ovnfs/internal/search/fsys"
-	"github.com/stencil-hq/ovnfs/rules"
 )
 
-// heldFile records the files below the cache roots as they were at the
-// snapshot's fence; see [heldRecord].
+// heldFile is where builds before the ledger kept a snapshot's record of
+// the files below its cache roots, as JSON lines; a snapshot such a build
+// took keeps it (see [heldRecord]).
 const heldFile = "held"
 
 // sumSize is the bytes of a SHA-256 digest a record keeps: enough to tell
 // two files apart by their bytes, short enough to keep one per file.
 const sumSize = 16
 
-// heldEntry is a file below a cache root as the fence saw it: what identifies
-// it in the folder, and the sum of its bytes. Past the fence it also carries
-// the change time the record last answered at (0 until it does).
+// heldEntry is a file below a cache root as a walk saw it: what identifies it
+// in the folder, the change time it had, and the sum of its bytes then.
 type heldEntry struct {
 	ino   uint64
 	size  int64
 	mtime int64
 	typ   fs.FileMode
+	ctime int64
 	sum   [sumSize]byte
-	// answered is the change time the record last answered at.
-	answered int64
 }
 
 // heldEntryOf describes the non-directory entry info, which must carry an
 // inode (Unix). Directories are born, not changed: the fence shows them by
-// birth time alone.
+// birth time alone. The change time is left for the caller to fill in.
 func heldEntryOf(info os.FileInfo) (heldEntry, bool) {
 	id, ok := ident.Of(info)
 	if !ok || id.Space() != ident.State || info.IsDir() {
@@ -66,106 +57,88 @@ func (e heldEntry) same(o heldEntry) bool {
 }
 
 // sumOf returns the sum of the bytes of the open file, read from its start
-// without moving its offset: a reader of the descriptor keeps its place.
-// It fails when the file is not the entry e when read, or changes while it is
-// read: the caller then answers for it as it did before.
-func sumOf(file *os.File, e heldEntry) ([sumSize]byte, error) {
+// without moving its offset (a reader of the descriptor keeps its place), and
+// the change time the file had throughout the read. It fails when the file is
+// not the entry e when read, or changes while it is read: the caller then
+// answers for it as it did before. A file that is no regular file has no
+// bytes to sum.
+func sumOf(file *os.File, e heldEntry) ([sumSize]byte, int64, error) {
 	var sum [sumSize]byte
 	if e.typ != 0 {
-		return sum, nil
+		return sum, 0, nil
 	}
 	before, err := fsys.FileChangeTime(file)
 	if err != nil {
-		return sum, err
+		return sum, 0, err
 	}
 	info, err := file.Stat()
 	now, ok := heldEntryOf(info)
 	if err != nil || !ok || !now.same(e) {
-		return sum, fs.ErrInvalid
+		return sum, 0, fs.ErrInvalid
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, io.NewSectionReader(file, 0, math.MaxInt64)); err != nil {
-		return sum, err
+		return sum, 0, err
 	}
 	if after, err := fsys.FileChangeTime(file); err != nil || after != before {
-		return sum, fs.ErrInvalid
+		return sum, 0, fs.ErrInvalid
 	}
 	copy(sum[:], h.Sum(nil))
-	return sum, nil
+	return sum, before, nil
 }
 
-// heldReport is one recorded file, as [heldFile] stores it.
-type heldReport struct {
-	Path     string      `json:"p"`
-	Ino      uint64      `json:"i"`
-	Size     int64       `json:"s"`
-	Mtime    int64       `json:"m"`
-	Type     fs.FileMode `json:"t"`
-	Sum      string      `json:"u"`
-	Answered int64       `json:"a"`
-}
-
-// heldRecord holds the files a snapshot's fence showed below the cache roots,
-// by view path, with the sum of their bytes. The fence hides a file once its
-// change time passes, since that is the only stamp no tool sets back: a file
-// made after the fence may carry any mtime, and so may one rewritten in place.
-// But a change time also moves when nothing in the file did: another name is
-// linked to it or unlinked (a package manager linking a store file into
-// another tree, a backup or a cleaned-up worktree), which is the common case
-// for the hard-linked files of a dependency tree. So the snapshot sums each
-// file it showed, and a file past the fence stays while the record holds its
-// path and the file is still the same inode, type, size and mtime with the
-// same bytes: the record then answers for it at that change time. Anything
-// else past the fence leaves the view as before, and a file whose bytes
-// differ is forgotten, so it never comes back.
+// A snapshot's fence hides a file once its change time passes, since that is
+// the only stamp no tool sets back: a file made after the fence may carry any
+// mtime, and so may one rewritten in place. But a change time also moves when
+// nothing in the file did: another name is linked to it or unlinked (a package
+// manager linking a store file into another tree, a backup or a cleaned-up
+// worktree), which is the common case for the hard-linked files of a
+// dependency tree. So the folder's ledger sums the files below its cache
+// roots, and a file past a snapshot's fence stays while the ledger has a row
+// the fence can use for its path (see [ledger.at]) and the file is still that
+// row's inode, type, size and mtime with the same bytes: the snapshot then
+// answers for it at that change time. Anything else past the fence leaves the
+// view as before, and a file whose bytes differ is forgotten by the snapshot,
+// so it never comes back there.
 //
-// The record is made by a walk of the cache roots when the snapshot is taken,
-// so it holds files the view never looked up. A file changed before the walk
-// reaches it is not recorded: the view answers for it as it did before. The
-// record is kept in [heldFile] with the snapshot.
-type heldRecord struct {
-	mu    sync.RWMutex
-	files map[string]heldEntry
-}
+// The rows a snapshot uses are made or confirmed by a walk of the cache roots
+// begun after its fence, so they hold files the view never looked up. A file
+// changed before the walk reaches it has no row the snapshot can use: the
+// view answers for it as it did before.
 
-// get returns the record's entry for p.
-func (r *heldRecord) get(p string) (heldEntry, bool) {
-	r.mu.RLock()
-	e, ok := r.files[p]
-	r.mu.RUnlock()
-	return e, ok
-}
-
-// put records p as e.
-func (r *heldRecord) put(p string, e heldEntry) {
-	r.mu.Lock()
-	if r.files == nil {
-		r.files = make(map[string]heldEntry)
+// record returns the ledger's row for the file at view path p that the
+// snapshot's fence can use, or else what an earlier build's record of the
+// snapshot has of it, unless the snapshot forgot p.
+func (c *Caches) record(p string) (heldEntry, bool) {
+	if c.ledger == nil || c.fence.at == 0 {
+		return heldEntry{}, false
 	}
-	r.files[p] = e
-	r.mu.Unlock()
+	c.heldMu.Lock()
+	gone := c.forgotten[p]
+	c.heldMu.Unlock()
+	if gone {
+		return heldEntry{}, false
+	}
+	if e, ok := c.ledger.at(p, c.fence.at); ok {
+		return e, true
+	}
+	return c.earlier.find(p, nil)
 }
 
-// forget ends the record of p, if any.
-func (r *heldRecord) forget(p string) {
-	r.mu.Lock()
-	delete(r.files, p)
-	r.mu.Unlock()
-}
-
-// held reports whether the record answers for the folder's entry that info,
+// held reports whether the snapshot answers for the folder's entry that info,
 // its lstat data at host, describes at view path p, whose change time is past
-// the fence (see [heldRecord]). file is that entry open, when the caller has
-// it: its bytes are read through that descriptor, the ones the view serves.
-// An answer records the change time it answered at, so a later lookup at the
-// same time needs no read. An entry that is no longer the recorded file, or
-// whose bytes differ, is forgotten (see [heldRecord]).
+// the fence. file is that entry open, when the caller has it: its bytes are
+// read through that descriptor, the ones the view serves. The ledger's sum
+// for the file's change time now spares the read where a walk made one. An
+// answer is remembered by change time, so a later lookup at the same time
+// needs no read. An entry that is no longer the recorded file, or whose bytes
+// differ, is forgotten.
 func (c *Caches) held(p, host string, info os.FileInfo, file *os.File) bool {
 	e, ok := heldEntryOf(info)
 	if !ok {
 		return false
 	}
-	old, there := c.heldFiles.get(p)
+	old, there := c.record(p)
 	if !there {
 		return false
 	}
@@ -177,238 +150,79 @@ func (c *Caches) held(p, host string, info os.FileInfo, file *os.File) bool {
 	if err != nil {
 		return false
 	}
-	if ctime == old.answered && ctime != 0 {
+	c.heldMu.Lock()
+	answered, was := c.answers[p]
+	c.heldMu.Unlock()
+	if was && ctime == answered && ctime != 0 {
 		return true
 	}
-	if file == nil && old.typ == 0 {
-		if file, err = hostfile.Open(host); err != nil {
+	sum, at, read := [sumSize]byte{}, ctime, false
+	if now, ok := c.ledger.newest(p); ok && now.same(e) && now.ctime == ctime {
+		sum = now.sum
+	} else if old.typ == 0 {
+		if file == nil {
+			if file, err = hostfile.Open(host); err != nil {
+				return false
+			}
+			defer file.Close()
+		}
+		if sum, at, err = sumOf(file, old); err != nil {
 			return false
 		}
-		defer file.Close()
-	}
-	sum, err := sumOf(file, old)
-	if err != nil {
-		return false
+		heldReads.Add(1)
+		read = true
 	}
 	if sum != old.sum {
 		c.forget(p)
 		return false
 	}
-	old.answered = ctime
-	c.heldFiles.put(p, old)
+	c.answer(p, at, read)
 	return true
 }
 
-// hold records the file at host, view path p, which info describes and the
-// fence shows: with the sum of its bytes as they are now, before the fence.
-// The sum is from's, an earlier snapshot's record, where from's fence still
-// shows the file and from recorded it as the same entry: the file has not
-// changed since from's walk summed it, which began past from's fence.
-// Relinked or rewritten since, it is summed again.
-func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) {
-	e, ok := heldEntryOf(info)
-	if !ok {
-		return
-	}
-	if old, there := c.heldFiles.get(p); there && old.same(e) && old.sum != [sumSize]byte{} {
-		return
-	}
-	if from != nil {
-		if old, there := from.heldFiles.get(p); there && old.same(e) && from.fence.shows(host, info) {
-			e.sum = old.sum
-			c.heldFiles.put(p, e)
-			return
-		}
-	}
-	if e.typ != 0 {
-		// No bytes to sum: opening a FIFO would wait for a writer.
-		c.heldFiles.put(p, e)
-		return
-	}
-	file, err := hostfile.Open(host)
-	if err != nil {
-		return
-	}
-	e.sum, err = sumOf(file, e)
-	// The bytes are the fence's only once they are read and the file still
-	// crosses no fence: the folder may have rewritten it since info was taken.
-	var after os.FileInfo
-	if err == nil {
-		if after, err = file.Stat(); err == nil && !c.fence.shows(host, after) {
-			err = fs.ErrInvalid
-		}
-	}
-	file.Close()
-	if err != nil {
-		return
-	}
-	c.heldFiles.put(p, e)
-}
+// answersKept is the answers a snapshot remembers, which bounds what it
+// keeps in memory for a folder of any size.
+const answersKept = 1024
 
-// Walks of the cache roots share two slots across all bases, so a burst of
-// snapshots reads the folder twice at a time at most.
-var walkSlots = make(chan struct{}, 2)
+// heldReads counts the files a snapshot's reads summed, for tests.
+var heldReads atomic.Int64
 
-// walk records the files below the folder's cache roots that the fence shows,
-// so that a later link change hides none the view has not looked up yet. It
-// runs at the lowest priority the OS offers, once a walk slot is free: it
-// reads every byte below the cache roots. The walk ends by keeping its record
-// with the snapshot; it ends early, unkept, once the snapshot is released or
-// the registry stops takes (see [Caches.stopping]).
-func (c *Caches) walk(b *Base) {
-	defer close(c.walked)
-	select {
-	case walkSlots <- struct{}{}:
-	case <-c.released:
-		return
-	case <-b.closing:
-		return
-	case <-b.config.StopTakes:
-		return
+// answer remembers that the snapshot answered for p at change time ctime.
+// Dropping answers only costs a later sum. read says that the answer took a
+// read of the file, no walk having seen it at that change time. Once as many
+// answers did as the snapshot remembers, remembering spares no more reads:
+// the folder was relinked at large, by an install, a backup or a removed
+// worktree. The snapshot then asks for a walk, which records those files at
+// the change time they have now, for every snapshot on the folder.
+func (c *Caches) answer(p string, ctime int64, read bool) {
+	c.heldMu.Lock()
+	if c.answers == nil || len(c.answers) >= answersKept {
+		c.answers = make(map[string]int64)
 	}
-	defer func() { <-walkSlots }()
-	from := b.walkedBefore(c)
-	runtime.LockOSThread()
-	lowprio.Thread()
-	prefix := ""
-	for _, root := range b.cacheRoots {
-		if prefix != "" && strings.HasPrefix(root, prefix+"/") {
-			continue
+	c.answers[p] = ctime
+	again := false
+	if read {
+		if c.reads++; c.reads >= answersKept {
+			c.reads, again = 0, true
 		}
-		if class, _ := b.Class(root); class != rules.Cache {
-			continue
-		}
-		if info, ok := b.folderRoot(root); !ok || !info.IsDir() {
-			continue
-		}
-		if c.walkDir(b, root, from) {
-			return
-		}
-		prefix = root
 	}
-	if !c.stopping(b) {
-		c.keep()
+	c.heldMu.Unlock()
+	if again {
+		c.ledger.again(c)
 	}
 }
 
-// stopping reports whether the snapshot's walk is to end early: the base no
-// longer serves the snapshot, or the base or the registry is closing.
-func (c *Caches) stopping(b *Base) bool {
-	select {
-	case <-c.released:
-		return true
-	default:
-		return b.stoppingTakes()
+// forget ends the snapshot's record of the file at view path p, which the view
+// answered absent or changed, so that no later change brings it back.
+func (c *Caches) forget(p string) {
+	if _, ok := c.record(p); !ok {
+		return // negative lookups of names never recorded must not accumulate
 	}
+	c.heldMu.Lock()
+	defer c.heldMu.Unlock()
+	delete(c.answers, p)
+	if c.forgotten == nil {
+		c.forgotten = make(map[string]bool)
+	}
+	c.forgotten[p] = true
 }
-
-// walkedBefore returns the newest snapshot b serves that was fenced before c
-// and whose walk ended, so that c's walk need not read again what has not
-// changed since (see [Caches.hold]); nil for none.
-func (b *Base) walkedBefore(c *Caches) *Caches {
-	var from *Caches
-	for _, o := range b.served() {
-		if o.fence.at == 0 || o.fence.at >= c.fence.at || from != nil && o.fence.at <= from.fence.at {
-			continue
-		}
-		select {
-		case <-o.walked:
-			from = o
-		default:
-		}
-	}
-	return from
-}
-
-// walkDir records the files of directory p, at or below a cache root, reusing
-// from's sums (see [Caches.hold]), and reports whether the walk is to end
-// early. It looks before each file: one file is the most a walk reads once it
-// is to end.
-func (c *Caches) walkDir(b *Base, p string, from *Caches) bool {
-	if c.stopping(b) {
-		return true
-	}
-	entries, err := fsys.ReadDir(b.lower(p))
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			if c.walkDir(b, p+"/"+info.Name(), from) {
-				return true
-			}
-			continue
-		}
-		if c.stopping(b) {
-			return true
-		}
-		if c.fence.shows("", info) {
-			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info, from)
-		}
-	}
-	return false
-}
-
-// keep writes the record below the snapshot's directory, replacing any earlier one.
-func (c *Caches) keep() {
-	f, err := os.Create(filepath.Join(c.dir, heldFile+".tmp"))
-	if err != nil {
-		return
-	}
-	w := bufio.NewWriter(f)
-	c.heldFiles.mu.RLock()
-	err = nil
-	for p, e := range c.heldFiles.files {
-		data, _ := json.Marshal(heldReport{Path: p, Ino: e.ino, Size: e.size, Mtime: e.mtime, Type: e.typ, Sum: hex.EncodeToString(e.sum[:]), Answered: e.answered})
-		if _, err = w.Write(append(data, '\n')); err != nil {
-			break
-		}
-	}
-	c.heldFiles.mu.RUnlock()
-	if err == nil {
-		err = w.Flush()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(filepath.Join(c.dir, heldFile+".tmp"), filepath.Join(c.dir, heldFile))
-	}
-	if err != nil {
-		os.Remove(filepath.Join(c.dir, heldFile+".tmp"))
-	}
-}
-
-// heldLoad reads the record the snapshot's walk kept; none is an empty record.
-func (c *Caches) heldLoad() {
-	f, err := os.Open(filepath.Join(c.dir, heldFile))
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	files := make(map[string]heldEntry)
-	s := bufio.NewScanner(f)
-	s.Buffer(make([]byte, 64*1024), 1<<20)
-	for s.Scan() {
-		var r heldReport
-		if json.Unmarshal(s.Bytes(), &r) != nil {
-			continue
-		}
-		e := heldEntry{ino: r.Ino, size: r.Size, mtime: r.Mtime, typ: r.Type, answered: r.Answered}
-		if _, err := hex.Decode(e.sum[:], []byte(r.Sum)); err != nil {
-			continue
-		}
-		files[r.Path] = e
-	}
-	c.heldFiles.mu.Lock()
-	c.heldFiles.files = files
-	c.heldFiles.mu.Unlock()
-}
-
-// forget ends the record of the file at view path p, which the view answered
-// absent, so that no later change brings it back.
-func (c *Caches) forget(p string) { c.heldFiles.forget(p) }
