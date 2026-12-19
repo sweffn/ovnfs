@@ -1213,7 +1213,7 @@ func (r *Registry) baseReservedLocked(id string) bool {
 
 // baseConfig supplies storage and nonblocking event callbacks to a base.
 func (r *Registry) baseConfig(id string) base.Config {
-	return base.Config{ID: id, StateDir: filepath.Join(r.config.State, "bases", id), Store: r.store, Stats: r.config.Stats, StopTakes: r.stop, DiscardTree: r.discard, FrozenLocal: r.config.FrozenLocal, OnFault: func(message string) { r.enqueueNotice(baseNotice{base: id, fault: message}) }}
+	return base.Config{ID: id, StateDir: filepath.Join(r.config.State, "bases", id), Store: r.store, Stats: r.config.Stats, StopTakes: r.stop, DiscardTree: r.discard, FrozenLocal: r.config.FrozenLocal, LedgerDir: r.ledgerDir(), OnFault: func(message string) { r.enqueueNotice(baseNotice{base: id, fault: message}) }}
 }
 
 // enqueueNotice avoids taking registry locks inside base exposure locks.
@@ -1360,5 +1360,15 @@ func (r *Registry) removeOrphansLocked() error {
 			}
 		}
 	}
+	folders := make([]string, 0, len(r.bases))
+	for _, b := range r.bases {
+		folders = append(folders, b.view.Meta().Dir)
+	}
+	if err := base.DropLedgers(r.ledgerDir(), folders); err != nil {
+		r.enqueueNotice(baseNotice{fault: "remove leftover ledgers: " + err.Error()})
+	}
 	return nil
 }
+
+// ledgerDir names the directory with the ledgers of the folders' cache roots.
+func (r *Registry) ledgerDir() string { return filepath.Join(r.config.State, "held") }

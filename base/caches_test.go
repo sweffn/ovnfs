@@ -1,7 +1,8 @@
 package base
 
 import (
-	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -338,11 +339,11 @@ func TestFencedFileReadsOnAcrossARelink(t *testing.T) {
 	}
 }
 
-// TestWalkReusesUnchangedSums takes a second snapshot's sums from the first's
-// record for files unchanged since the first's fence, without reading them
-// again: the first record's sums are swapped for a mark only a reuse copies.
-// A file relinked since crosses the first fence and is summed again, as is one
-// the first record does not hold the same entry of.
+// TestWalkReusesUnchangedSums sums only what changed since the ledger last
+// saw it: a second snapshot's walk reads the file relinked and the one touched
+// since the first walk, and none of the others, and a second base on the
+// same folder, sharing the ledger, reads none at all. Both snapshots then
+// hold the relinked file at their own fence.
 func TestWalkReusesUnchangedSums(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a Windows stat carries no link count")
@@ -354,50 +355,218 @@ func TestWalkReusesUnchangedSums(t *testing.T) {
 	}
 	links := filepath.Join(dir, "links")
 	writeTestFile(t, filepath.Join(links, ".keep"), "")
-	b, _ := createTestBase(t, repo, nil)
+	ledgers := filepath.Join(t.TempDir(), "held")
+	shared := func(c *Config, _ *source.Options) { c.LedgerDir = ledgers }
+	b, _ := createTestBase(t, repo, shared)
+	before := ledgerSums.Load()
 	first := b.TakeCaches("c1")
 	<-first.walked
-	mark := [sumSize]byte{1, 2, 3}
-	for _, name := range []string{"same.js", "linked.js", "touched.js"} {
-		p := "node_modules/pkg/" + name
-		e, ok := first.heldFiles.get(p)
-		if !ok {
-			t.Fatalf("first snapshot holds no %s", p)
-		}
-		e.sum = mark
-		if name == "touched.js" {
-			e.mtime++
-		}
-		first.heldFiles.put(p, e)
+	if n := ledgerSums.Load() - before; n != 3 {
+		t.Errorf("first walk summed %d files, want 3", n)
 	}
 	if err := os.Link(filepath.Join(pkg, "linked.js"), filepath.Join(links, "linked.js")); err != nil {
 		t.Fatal(err)
 	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(pkg, "touched.js"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	before = ledgerSums.Load()
 	second := b.TakeCaches("c2")
 	<-second.walked
-	var summed [sumSize]byte
-	whole := sha256.Sum256([]byte("v1"))
-	copy(summed[:], whole[:])
-	for name, want := range map[string][sumSize]byte{"same.js": mark, "linked.js": summed, "touched.js": summed} {
-		if e, ok := second.heldFiles.get("node_modules/pkg/" + name); !ok || e.sum != want {
-			t.Errorf("second snapshot's sum of %s = %x, %v; want %x", name, e.sum, ok, want)
+	if n := ledgerSums.Load() - before; n != 2 {
+		t.Errorf("second walk summed %d files, want the relinked and the touched one", n)
+	}
+	other, _ := createTestBase(t, repo, shared)
+	before = ledgerSums.Load()
+	third := other.TakeCaches("c3")
+	<-third.walked
+	if n := ledgerSums.Load() - before; n != 0 {
+		t.Errorf("a walk for another base on the folder summed %d files, want none", n)
+	}
+	for _, c := range []*Caches{first, second, third} {
+		view := c.owner.Bottom(c)
+		if got := read(t, view, "node_modules/pkg/linked.js"); got != "v1" {
+			t.Errorf("snapshot %s: linked.js = %q, want v1", c.id, got)
 		}
 	}
 }
 
+// TestSnapshotOfAnEarlierBuildKeepsItsRecord reopens a snapshot as a build
+// before the ledger left it, with the record of what its walk summed. The
+// snapshot still shows a file another name was linked to since its fence,
+// and not one rewritten in place since, with its size and mtime as they
+// were. The ledger's first walk reads only what the record cannot vouch for:
+// those two, a file the record has as another file, and one it lacks.
+func TestSnapshotOfAnEarlierBuildKeepsItsRecord(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows stat carries no inode")
+	}
+	repo, dir := repository(t)
+	pkg := filepath.Join(dir, "node_modules", "pkg")
+	names := []string{"same.js", "a<b \"c\".js", "relinked.js", "rewritten.js", "other.js", "unrecorded.js"}
+	for _, name := range names {
+		writeTestFile(t, filepath.Join(pkg, name), "v1 "+name)
+	}
+	ledgers := filepath.Join(t.TempDir(), "held")
+	first, config := createTestBase(t, repo, func(c *Config, _ *source.Options) { c.LedgerDir = ledgers })
+	taken := first.TakeCaches("c1")
+	<-taken.walked
+	fence, snapshot := taken.fence.at, taken.dir
+	// What the earlier build's walk recorded, and the state it left.
+	sums := make(map[string][sumSize]byte)
+	var record []byte
+	for _, name := range names {
+		row, ok := taken.record("node_modules/pkg/" + name)
+		if !ok {
+			t.Fatalf("the walk left no row of %s", name)
+		}
+		sums[name] = row.sum
+		switch name {
+		case "unrecorded.js":
+			continue
+		case "other.js":
+			row.ino, row.sum = row.ino+1, [sumSize]byte{1}
+		}
+		line, err := json.Marshal(heldLine{Path: "node_modules/pkg/" + name, Ino: row.ino, Size: row.size, Mtime: row.mtime, Type: row.typ, Sum: hex.EncodeToString(row.sum[:])})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record = append(append(record, line...), '\n')
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(ledgers); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(snapshot, walkedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapshot, heldFile), record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rewritten := filepath.Join(pkg, "rewritten.js")
+	info, err := os.Lstat(rewritten)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rewritten, "v2 rewritten.js")
+	if err := os.Chtimes(rewritten, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(pkg, "relinked.js"), filepath.Join(dir, "another-name")); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := Open(config, first.Meta())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	before := ledgerSums.Load()
+	c := b.OpenCaches("c1")
+	<-c.walked
+	if n := ledgerSums.Load() - before; n != 4 {
+		t.Errorf("the walk read %d files, want 4: the relinked one, the rewritten one, the one the record has as another file and the one it lacks", n)
+	}
+	if c.fence.at != fence {
+		t.Fatalf("the snapshot reopened fenced at %d, taken at %d", c.fence.at, fence)
+	}
+	view := b.Bottom(c)
+	for _, name := range names {
+		if name == "rewritten.js" {
+			continue
+		}
+		if got := read(t, view, "node_modules/pkg/"+name); got != "v1 "+name {
+			t.Errorf("%s = %q through the snapshot", name, got)
+		}
+		if row, ok := c.record("node_modules/pkg/" + name); !ok || row.sum != sums[name] {
+			t.Errorf("%s: recorded as %x, %v, want the sum of its bytes %x", name, row.sum, ok, sums[name])
+		}
+	}
+	gone(t, view, "rewritten in place past the fence", "node_modules/pkg/rewritten.js")
+	// The next snapshot shows the rewritten file, by a sum of its bytes now.
+	next := b.TakeCaches("c2")
+	<-next.walked
+	if row, ok := next.record("node_modules/pkg/rewritten.js"); !ok || row.sum == sums["rewritten.js"] {
+		t.Errorf("rewritten.js: row %x, %v, want a sum of its new bytes, not %x", row.sum, ok, sums["rewritten.js"])
+	}
+	if got := read(t, b.Bottom(next), "node_modules/pkg/rewritten.js"); got != "v2 rewritten.js" {
+		t.Errorf("rewritten.js = %q", got)
+	}
+	// The record goes with the snapshot's directory.
+	if err := os.RemoveAll(b.ReleaseCaches("c1")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReadsOfAFolderRelinkedAtLargeAskForAWalk links another name to more
+// files than a snapshot remembers answers for, with no snapshot taken since:
+// a read sums each once, the snapshot has the ledger walk again, and after
+// that walk no read sums a file, where each would read all of its file again.
+func TestReadsOfAFolderRelinkedAtLargeAskForAWalk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows stat carries no link count")
+	}
+	repo, dir := repository(t)
+	pkg := filepath.Join(dir, "node_modules", "pkg")
+	links := filepath.Join(dir, "links")
+	writeTestFile(t, filepath.Join(links, ".keep"), "")
+	names := make([]string, answersKept+50)
+	for i := range names {
+		names[i] = fmt.Sprintf("f%04d.js", i)
+		writeTestFile(t, filepath.Join(pkg, names[i]), "v1")
+	}
+	b, _ := createTestBase(t, repo, nil)
+	c := b.TakeCaches("c1")
+	<-c.walked
+	c.Wait()
+	for _, name := range names {
+		if err := os.Link(filepath.Join(pkg, name), filepath.Join(links, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := b.Bottom(c)
+	readAll := func() {
+		t.Helper()
+		for _, name := range names {
+			if got := read(t, view, "node_modules/pkg/"+name); got != "v1" {
+				t.Fatalf("%s after the folder linked another name to it = %q, want v1", name, got)
+			}
+		}
+	}
+	walked := ledgerSums.Load()
+	readAll()
+	walking := func() bool {
+		c.ledger.wmu.Lock()
+		defer c.ledger.wmu.Unlock()
+		return c.ledger.running
+	}
+	for deadline := time.Now().Add(30 * time.Second); ledgerSums.Load()-walked < int64(len(names)) || walking(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a walk summed %d of the %d relinked files", ledgerSums.Load()-walked, len(names))
+		}
+	}
+	before := heldReads.Load()
+	readAll()
+	if n := heldReads.Load() - before; n != 0 {
+		t.Errorf("reads after the walk summed %d files, want none", n)
+	}
+}
+
 // TestRetakeDropsTheEarlierRecord takes a snapshot again under a new fence
-// without the record its earlier walk kept: that record sums the files as the
-// earlier fence showed them, so neither the snapshot nor a later walk reusing
-// its sums may read it once the new fence is set.
+// without the mark of its earlier walk: rows that walk saw tell nothing of the
+// new fence, so the snapshot waits for a walk begun past it.
 func TestRetakeDropsTheEarlierRecord(t *testing.T) {
 	repo, dir := repository(t)
 	writeTestFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "v1")
 	b, config := createTestBase(t, repo, nil)
 	id := VirtualCachesPrefix + "000000000001"
 	<-b.TakeCaches(id).walked
-	held := filepath.Join(config.StateDir, cachesDir, id, heldFile)
-	if _, err := os.Stat(held); err != nil {
-		t.Fatalf("walk kept no record: %v", err)
+	walked := filepath.Join(config.StateDir, cachesDir, id, walkedFile)
+	if _, err := os.Stat(walked); err != nil {
+		t.Fatalf("walk left no mark: %v", err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
@@ -422,8 +591,8 @@ func TestRetakeDropsTheEarlierRecord(t *testing.T) {
 	if c := reopened.OpenCaches(id); c.fence.at == 0 {
 		t.Fatal("the unfenced snapshot was not taken again")
 	}
-	if _, err := os.Stat(held); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("record of the earlier fence after the snapshot was taken again: %v", err)
+	if _, err := os.Stat(walked); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("mark of the earlier walk after the snapshot was taken again: %v", err)
 	}
 }
 
@@ -577,15 +746,15 @@ func TestCacheWalkQueue(t *testing.T) {
 			t.Fatalf("snapshot %s never walked once the slots were free", c.id)
 		}
 		// A Windows stat carries no inode, so a walk there holds no records.
-		if _, ok := c.heldFiles.get("node_modules/pkg/index.js"); !ok && runtime.GOOS != "windows" {
+		if _, ok := c.record("node_modules/pkg/index.js"); !ok && runtime.GOOS != "windows" {
 			t.Errorf("snapshot %s holds no record of a file its fence showed", c.id)
 		}
 	}
 }
 
 // TestReleasedSnapshotStopsItsWalk ends the walk of a snapshot the base stops
-// serving, here one still queued for a walk slot: the release returns once it
-// ended, and no record is kept in the directory the caller takes over.
+// serving, here one still queued for a walk slot: the release returns at
+// once, and no mark is left in the directory the caller takes over.
 func TestReleasedSnapshotStopsItsWalk(t *testing.T) {
 	repo, dir := repository(t)
 	writeTestFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "v1")
@@ -612,8 +781,8 @@ func TestReleasedSnapshotStopsItsWalk(t *testing.T) {
 	default:
 		t.Fatal("the walk of a released snapshot runs on")
 	}
-	if _, err := os.Stat(filepath.Join(gone, heldFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a released snapshot's walk kept a record: %v", err)
+	if _, err := os.Stat(filepath.Join(gone, walkedFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a released snapshot was marked walked: %v", err)
 	}
 }
 
