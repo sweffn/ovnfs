@@ -54,7 +54,7 @@ func TestWalkPassesSpecialFiles(t *testing.T) {
 	c := b.TakeCaches("c1")
 	ended("the walk", c.walked)
 	for _, p := range []string{"node_modules/pkg/index.js", "node_modules/pkg/fifo", "node_modules/pkg/link"} {
-		if _, ok := c.heldFiles.get(p); !ok {
+		if _, ok := c.record(p); !ok {
 			t.Errorf("walk holds no record of %s", p)
 		}
 	}

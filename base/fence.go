@@ -35,7 +35,7 @@ import (
 //     and nothing the folder makes later appears. Another name linked to a
 //     file, or unlinked from it, changes no byte of it: the snapshot's record
 //     of the files it showed keeps such a file in the checkout (see
-//     [heldRecord]).
+//     [Caches.held]).
 //
 // So a host build never hands a checkout output newer than the checkout's own
 // sources, which build tools that trust mtimes, such as cargo, would take for
@@ -178,7 +178,7 @@ func (v bottom) evicted(p string) (entry, error) {
 // shows reports whether the view shows the folder's entry that info, its lstat
 // data, describes at host, at view path p below a cache root: the fence does,
 // or the record does, for a file past it that is still the one it summed (see
-// [heldRecord]).
+// [Caches.held]).
 func (v bottom) shows(p, host string, info os.FileInfo) bool {
 	return v.c.fence.shows(host, info) || v.c.held(p, host, info, nil)
 }
@@ -316,7 +316,7 @@ func (v bottom) openFenced(p string, e entry) (overlay.Content, error) {
 		return nil, absent(p)
 	}
 	// A read past the fence is whole only as the record has the open file.
-	if old, there := v.c.heldFiles.get(p); there && old.same(heldEntryOfOrZero(opened)) {
+	if old, there := v.c.record(p); there && old.same(heldEntryOfOrZero(opened)) {
 		f.held = &heldState{entry: old, sum: old.sum}
 		at, _ := fsys.FileChangeTime(file)
 		f.held.answered.Store(at)
@@ -327,7 +327,7 @@ func (v bottom) openFenced(p string, e entry) (overlay.Content, error) {
 // fencedFile is an open folder file below a cache root. Its entry leaves the
 // view when the folder changes it. Once its inode crosses the fence a read
 // fails with ESTALE, even if a writer restored the size and mtime, unless the
-// record sums the descriptor's bytes to the file it showed (see [heldRecord]).
+// record sums the descriptor's bytes to the file it showed (see [Caches.held]).
 type fencedFile struct {
 	// file is no embedded field: none of its methods may reach the content
 	// past the checks below, as its WriteTo would for an io.Copy.
@@ -378,7 +378,7 @@ func (f *fencedFile) Close() error { return f.file.Close() }
 // any bytes. An unlink that advances ctime invalidates the handle too, unless
 // the record holds the file: then it is whole while it is still that entry
 // with the bytes the record summed, at the change time answered last or
-// summed again from this descriptor (see [heldRecord]).
+// summed again from this descriptor (see [Caches.held]).
 func (f *fencedFile) intact() error {
 	changed, err := fsys.FileChangeTime(f.file)
 	if err != nil {
@@ -393,7 +393,7 @@ func (f *fencedFile) intact() error {
 	if changed == f.held.answered.Load() {
 		return nil
 	}
-	if sum, err := sumOf(f.file, f.held.entry); err != nil || sum != f.held.sum {
+	if sum, _, err := sumOf(f.file, f.held.entry); err != nil || sum != f.held.sum {
 		return &fs.PathError{Op: "read", Path: f.path, Err: syscall.ESTALE}
 	}
 	f.held.answered.Store(changed)
